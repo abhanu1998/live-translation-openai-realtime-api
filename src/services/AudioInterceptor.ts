@@ -118,12 +118,24 @@ export default class AudioInterceptor {
       if (!this.#agentOpenAISocket) {
         this.logger.error('Agent OpenAI WebSocket is not available.');
         return;
-      } else {
-        this.forwardAudioToOpenAIForTranslation(
-          this.#agentOpenAISocket,
-          message.media.payload,
-        );
       }
+      if (!message.media.payload || message.media.payload.length === 0) {
+        this.logger.warn('Empty audio payload received from agent');
+        return;
+      }
+      // Decode base64 payload from Twilio (mulaw audio)
+      // This ensures we have valid base64 and proper handling
+      const audioData = Buffer.from(message.media.payload, 'base64');
+      if (audioData.length === 0) {
+        this.logger.warn('Decoded audio data is empty');
+        return;
+      }
+      // Re-encode to base64 for OpenAI (OpenAI expects base64 encoded audio)
+      const audioBase64 = audioData.toString('base64');
+      this.forwardAudioToOpenAIForTranslation(
+        this.#agentOpenAISocket,
+        audioBase64,
+      );
     }
   }
 
@@ -135,9 +147,22 @@ export default class AudioInterceptor {
       this.logger.error('Caller OpenAI WebSocket is not available.');
       return;
     }
+    if (!message.media.payload || message.media.payload.length === 0) {
+      this.logger.warn('Empty audio payload received from caller');
+      return;
+    }
+    // Decode base64 payload from Twilio (mulaw audio)
+    // This ensures we have valid base64 and proper handling
+    const audioData = Buffer.from(message.media.payload, 'base64');
+    if (audioData.length === 0) {
+      this.logger.warn('Decoded audio data is empty');
+      return;
+    }
+    // Re-encode to base64 for OpenAI (OpenAI expects base64 encoded audio)
+    const audioBase64 = audioData.toString('base64');
     this.forwardAudioToOpenAIForTranslation(
       this.#callerOpenAISocket,
-      message.media.payload,
+      audioBase64,
     );
   }
 
@@ -146,7 +171,7 @@ export default class AudioInterceptor {
    * @private
    */
   private setupOpenAISockets() {
-    const url = 'wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-10-01';
+    const url = 'wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview';
     const callerSocket = new WebSocket(url, {
       headers: {
         Authorization: `Bearer ${this.config.OPENAI_API_KEY}`,
@@ -181,7 +206,12 @@ export default class AudioInterceptor {
         input_audio_format: 'g711_ulaw',
         output_audio_format: 'g711_ulaw',
         input_audio_transcription: {model: 'whisper-1'},
-        turn_detection: {type: 'server_vad'},
+        turn_detection: {
+          type: 'server_vad',
+          threshold: 0.5,
+          prefix_padding_ms: 300,
+          silence_duration_ms: 400
+        },
         //Setting temperature to minimum allowed value to get deterministic translation results
         temperature: 0.6
       }
@@ -194,7 +224,12 @@ export default class AudioInterceptor {
         input_audio_format: 'g711_ulaw',
         output_audio_format: 'g711_ulaw',
         input_audio_transcription: {model: 'whisper-1'},
-        turn_detection: {type: 'server_vad'},
+        turn_detection: {
+          type: 'server_vad',
+          threshold: 0.5,
+          prefix_padding_ms: 300,
+          silence_duration_ms: 400
+        },
         //Setting temperature to minimum allowed value to get deterministic translation results
         temperature: 0.6
       }
@@ -222,9 +257,38 @@ export default class AudioInterceptor {
 
     // Event listeners for when a message is received from the server
     callerSocket.on('message', (msg) => {
-      this.logger.info(`Caller message from OpenAI: ${msg}`);
       const currentTime = new Date().getTime();
-      const message = JSON.parse(msg) as OpenAIMessage;
+      const message = JSON.parse(msg.toString()) as any;
+      
+      // Log all message types for debugging
+      this.logger.debug(`Caller message type from OpenAI: ${message.type}`);
+      
+      // Log transcription events - check multiple possible event structures
+      if (message.type === 'conversation.item.input_audio_transcription.completed') {
+        const transcript = message.transcript || message.item?.input_audio_transcription?.transcript || '';
+        console.log('FINAL TRANSCRIPT', transcript);
+        this.logger.info(`Caller final transcript: ${transcript}`);
+      }
+      if (message.type === 'conversation.item.input_audio_transcription.delta') {
+        const delta = message.delta || message.item?.input_audio_transcription?.delta || '';
+        console.log('DELTA', delta);
+        this.logger.debug(`Caller transcript delta: ${delta}`);
+      }
+      
+      // Also check for response.text.delta which might contain transcription
+      if (message.type === 'response.text.delta') {
+        const delta = message.delta || '';
+        if (delta) {
+          console.log('DELTA', delta);
+          this.logger.debug(`Caller text delta: ${delta}`);
+        }
+      }
+      
+      // Log full message for unknown types to help debug
+      if (!['input_audio_buffer.speech_stopped', 'response.audio.delta', 'conversation.item.input_audio_transcription.completed', 'conversation.item.input_audio_transcription.delta', 'response.text.delta', 'session.created', 'session.updated'].includes(message.type)) {
+        this.logger.info(`Caller message from OpenAI: ${JSON.stringify(message).substring(0, 200)}`);
+      }
+      
       if (message.type === 'input_audio_buffer.speech_stopped') {
         if (!this.#callerMessages) {
           this.#callerMessages = [];
@@ -249,9 +313,38 @@ export default class AudioInterceptor {
       }
     });
     agentSocket.on('message', (msg) => {
-      this.logger.info(`Agent message from OpenAI: ${msg.toString()}`);
       const currentTime = new Date().getTime();
-      const message = JSON.parse(msg) as OpenAIMessage;;
+      const message = JSON.parse(msg.toString()) as any;
+      
+      // Log all message types for debugging
+      this.logger.debug(`Agent message type from OpenAI: ${message.type}`);
+      
+      // Log transcription events - check multiple possible event structures
+      if (message.type === 'conversation.item.input_audio_transcription.completed') {
+        const transcript = message.transcript || message.item?.input_audio_transcription?.transcript || '';
+        console.log('FINAL TRANSCRIPT', transcript);
+        this.logger.info(`Agent final transcript: ${transcript}`);
+      }
+      if (message.type === 'conversation.item.input_audio_transcription.delta') {
+        const delta = message.delta || message.item?.input_audio_transcription?.delta || '';
+        console.log('DELTA', delta);
+        this.logger.debug(`Agent transcript delta: ${delta}`);
+      }
+      
+      // Also check for response.text.delta which might contain transcription
+      if (message.type === 'response.text.delta') {
+        const delta = message.delta || '';
+        if (delta) {
+          console.log('DELTA', delta);
+          this.logger.debug(`Agent text delta: ${delta}`);
+        }
+      }
+      
+      // Log full message for unknown types to help debug
+      if (!['input_audio_buffer.speech_stopped', 'response.audio.delta', 'conversation.item.input_audio_transcription.completed', 'conversation.item.input_audio_transcription.delta', 'response.text.delta', 'session.created', 'session.updated'].includes(message.type)) {
+        this.logger.info(`Agent message from OpenAI: ${JSON.stringify(message).substring(0, 200)}`);
+      }
+      
       if (message.type === 'input_audio_buffer.speech_stopped') {
         if (!this.#agentMessages) {
           this.#agentMessages = [];
@@ -307,7 +400,9 @@ export default class AudioInterceptor {
     return totalTime / filtered.length;
   }
 
-  private forwardAudioToOpenAIForTranslation(socket: WebSocket, audio: String) {
+  private forwardAudioToOpenAIForTranslation(socket: WebSocket, audio: string) {
+    // Log audio being sent to OpenAI for debugging
+    this.logger.debug(`Forwarding audio to OpenAI: ${audio.substring(0, 20)}... (length: ${audio.length})`);
     this.sendMessageToOpenAI(socket, {
       type: 'input_audio_buffer.append',
       audio: audio,

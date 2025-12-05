@@ -177,6 +177,10 @@ export default class StreamSocket {
         this.onStartCallback.map((cb) => cb(parsed));
         this.streamSid = parsed.start.streamSid;
       } else if (parsed.event === 'media') {
+        // Log media frame receipt for debugging
+        const payload = parsed.media.payload || '';
+        console.log('MEDIA FRAME RECEIVED', payload.substring(0, 20));
+        this.logger.debug(`Media frame received: ${payload.substring(0, 20)}...`);
         this.onMediaCallback.map((cb) => cb(parsed));
       } else if (parsed.event === 'stop') {
         this.onMediaCallback = [];
